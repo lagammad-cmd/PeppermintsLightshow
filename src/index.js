@@ -80,4 +80,93 @@ export class Show extends DurableObject {
   async webSocketError() {}
 
   status(now) {
-    const last =
+    const last = this.s.cues.filter((c) => c.at <= now).pop() || null;
+    return {
+      phones: this.ctx.getWebSockets().length,
+      closed: this.s.closed,
+      scene: last ? last.scene : null,
+      next: ORDER[this.s.pos + 1] || null,
+      pos: this.s.pos,
+      serverNow: now,
+    };
+  }
+
+  async save() { await this.ctx.storage.put("s", this.s); }
+
+  /** Start telling every phone the new state, a few at a time. */
+  startBroadcast() {
+    this.bcast = { i: 0 };
+    return this.ctx.storage.setAlarm(Date.now());
+  }
+
+  async alarm() {
+    const now = Date.now();
+    const all = this.ctx.getWebSockets();
+    const text = this.msg(now);
+    let batch;
+    if (this.s.closed) batch = all.slice(0, CHUNK);                  // closing: send, hang up, repeat until none are left
+    else { batch = all.slice(this.bcast.i, this.bcast.i + CHUNK); this.bcast.i += CHUNK; }
+    for (const ws of batch) {
+      try { ws.send(text); if (this.s.closed) ws.close(1000, "The show has ended."); } catch (e) { /* that phone is gone */ }
+    }
+    const more = this.s.closed ? all.length > batch.length : this.bcast.i < all.length;
+    if (more) await this.ctx.storage.setAlarm(Date.now());
+  }
+
+  async admin(request, now) {
+    let b;
+    try { b = JSON.parse(await request.text()); } catch (e) { throw new Error("Bad request."); }
+    this.checkKey(String(b.key || ""), request.headers.get("cf-connecting-ip") || "local", now);
+    const act = b.action;
+    if (act === "check" || act === "stats") return send({ ok: true, status: this.status(now) });
+
+    if (act === "cue" || act === "next") {
+      if (this.s.closed) throw new Error("The show is closed. Press Reopen first.");
+      let scene = String(b.scene || "");
+      if (act === "next") {
+        scene = ORDER[this.s.pos + 1];
+        if (!scene) throw new Error("That was the last scene.");
+      } else if (!SCENES.includes(scene)) throw new Error("Unknown scene.");
+      const lead = Math.min(60, Math.max(0, Number(b.lead) || 0));
+      const at = now + Math.round(lead * 1000);
+      const idx = ORDER.indexOf(scene);
+      if (idx >= 0) this.s.pos = idx;
+      this.s.seq += 1;
+      const past = this.s.cues.filter((c) => c.at <= now).slice(-2);      // a new cue replaces any not-yet-started one
+      this.s.cues = [...past, { seq: this.s.seq, scene, at }];
+      await this.save();
+      await this.startBroadcast();
+      return send({ ok: true, status: this.status(now) });
+    }
+    if (act === "close") { this.s.closed = true; await this.save(); await this.startBroadcast(); return send({ ok: true, status: this.status(now) }); }
+    if (act === "reopen") { this.s.closed = false; await this.save(); return send({ ok: true, status: this.status(now) }); }
+    if (act === "reset") {
+      this.s = { seq: this.s.seq + 1, cues: [], closed: false, pos: -1 };
+      await this.save(); await this.startBroadcast();
+      return send({ ok: true, status: this.status(now) });
+    }
+    throw new Error("Unknown request.");
+  }
+
+  checkKey(key, ip, now) {
+    const real = this.env.ADMIN_KEY;
+    if (!real) throw new Error("No admin key yet. Set ADMIN_KEY in Cloudflare.");
+    const f = this.fails.get(ip) || { n: 0, until: 0 };
+    if (f.until > now) throw new Error("Too many wrong keys. Wait a minute and try again.");
+    if (!safeEqual(key, String(real))) {
+      f.n += 1;
+      if (f.n >= MAX_FAILS) { f.until = now + LOCK_MS; f.n = 0; }
+      if (this.fails.size > 500) this.fails.clear();
+      this.fails.set(ip, f);
+      throw new Error("Wrong admin key.");
+    }
+    this.fails.delete(ip);
+  }
+}
+
+function safeEqual(a, b) {
+  let d = a.length ^ b.length;
+  const n = Math.max(a.length, b.length);
+  for (let i = 0; i < n; i++) d |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+  return d === 0;
+}
